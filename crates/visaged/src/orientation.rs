@@ -19,10 +19,18 @@
 //! drops the claim by itself when the daemon's bus connection closes.
 //! Anything unavailable (no sensor, no proxy) means no rotation: the sensor
 //! can never make a verify fail.
+//!
+//! Until the first reading the orientation is unknown, not upright. A verify
+//! that arrives in that window (right after the daemon starts, which is also
+//! right after every resume, when the lock screen asks first) waits for the
+//! reading, up to `SETTLE_WAIT`. Without that wait it examined the frames
+//! unrotated and, on a tablet held upside down, rejected the user once.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use futures_lite::StreamExt;
 
@@ -181,14 +189,39 @@ const RETRY: Duration = Duration::from_secs(10);
 /// Without this, rotation was off for the whole RETRY after a proxy restart.
 const RESTART_RETRY: Duration = Duration::from_secs(1);
 
+/// How long a verify waits for the first orientation reading. After a restart
+/// iio-sensor-proxy is already running and the reading follows within a few
+/// milliseconds (measured on a ThinkPad X12 after resume); a cold sensor hub
+/// can take longer. Past it the verify goes on unrotated.
+pub const SETTLE_WAIT: Duration = Duration::from_secs(2);
+
+/// Stored while no reading has been taken yet.
+const UNKNOWN: u8 = u8::MAX;
+
 /// The current rotation for the device orientation, shared between the
-/// watcher and the verify handler. Starts as no rotation.
-#[derive(Debug, Clone, Default)]
-pub struct DeviceRotation(Arc<AtomicU8>);
+/// watcher and the verify handler. Starts unknown: see [`Self::settled`].
+#[derive(Debug, Clone)]
+pub struct DeviceRotation(Arc<Shared>);
+
+#[derive(Debug)]
+struct Shared {
+    value: AtomicU8,
+    known: Notify,
+}
+
+impl Default for DeviceRotation {
+    fn default() -> Self {
+        Self(Arc::new(Shared {
+            value: AtomicU8::new(UNKNOWN),
+            known: Notify::new(),
+        }))
+    }
+}
 
 impl DeviceRotation {
+    /// The latest rotation; no rotation while none is known yet.
     pub fn get(&self) -> Rotation {
-        match self.0.load(Ordering::Relaxed) {
+        match self.0.value.load(Ordering::Relaxed) {
             1 => Rotation::Cw90,
             2 => Rotation::Half,
             3 => Rotation::Ccw90,
@@ -196,9 +229,31 @@ impl DeviceRotation {
         }
     }
 
+    fn is_known(&self) -> bool {
+        self.0.value.load(Ordering::Relaxed) != UNKNOWN
+    }
+
+    /// The rotation, waiting up to `wait` for the first reading if there has
+    /// been none yet. Never fails: still unknown after `wait` is no rotation.
+    pub async fn settled(&self, wait: Duration) -> Rotation {
+        if !self.is_known() {
+            let known = self.0.known.notified();
+            tokio::pin!(known);
+            // Registered before the second check, so a reading that lands
+            // between the check and the wait still wakes it.
+            known.as_mut().enable();
+            if !self.is_known() {
+                let _ = tokio::time::timeout(wait, known).await;
+            }
+        }
+        self.get()
+    }
+
     fn set(&self, rotation: Rotation) {
         self.0
+            .value
             .store((rotation.degrees() / 90) as u8, Ordering::Relaxed);
+        self.0.known.notify_waiters();
     }
 }
 
@@ -234,6 +289,8 @@ async fn watch(conn: &zbus::Connection, current: &DeviceRotation) -> zbus::Resul
     let mut owner_changes = proxy.inner().receive_owner_changed().await?;
     if !proxy.has_accelerometer().await? {
         tracing::info!("no accelerometer, VISAGE_ROTATE=auto will not rotate");
+        // Known now: a verify must not wait for a reading that cannot come.
+        current.set(Rotation::None);
         // A sensor may appear when the proxy restarts.
         owner_changes.next().await;
         return Ok(());
@@ -251,8 +308,11 @@ async fn watch(conn: &zbus::Connection, current: &DeviceRotation) -> zbus::Resul
             "device orientation"
         );
     };
-    if let Ok(orientation) = proxy.accelerometer_orientation().await {
-        apply(&orientation);
+    match proxy.accelerometer_orientation().await {
+        Ok(orientation) => apply(&orientation),
+        // Not upright for sure, but known: verifies go on unrotated rather
+        // than each waiting for the next orientation change.
+        Err(_) => current.set(Rotation::None),
     }
     loop {
         tokio::select! {
@@ -359,6 +419,42 @@ mod tests {
             .expect("the watcher must give up, not hang, without a proxy");
         assert_eq!(current.get(), Rotation::None);
         assert_eq!(delay, RETRY);
+    }
+
+    #[tokio::test]
+    async fn a_verify_before_the_first_reading_waits_for_it() {
+        let current = DeviceRotation::default();
+        assert!(!current.is_known());
+        let setter = current.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            setter.set(Rotation::Half);
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(
+            current.settled(Duration::from_secs(5)).await,
+            Rotation::Half
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn no_reading_in_time_means_no_rotation() {
+        let current = DeviceRotation::default();
+        let rotation = current.settled(Duration::from_millis(20)).await;
+        assert_eq!(rotation, Rotation::None);
+    }
+
+    #[tokio::test]
+    async fn a_known_rotation_does_not_wait() {
+        let current = DeviceRotation::default();
+        current.set(Rotation::Cw90);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            current.settled(Duration::from_secs(5)).await,
+            Rotation::Cw90
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[test]

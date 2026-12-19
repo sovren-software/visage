@@ -444,7 +444,12 @@ impl VisageService {
         let rotation = match rotate {
             crate::orientation::RotateMode::Off => crate::orientation::Rotation::None,
             crate::orientation::RotateMode::Fixed(r) => r,
-            crate::orientation::RotateMode::Auto => self.state.lock().await.device_rotation.get(),
+            crate::orientation::RotateMode::Auto => {
+                let device_rotation = self.state.lock().await.device_rotation.clone();
+                device_rotation
+                    .settled(crate::orientation::SETTLE_WAIT)
+                    .await
+            }
         };
 
         // --- Run engine with timeout (no lock held) ---
