@@ -71,6 +71,8 @@ async fn main() -> Result<()> {
     // 4. Register D-Bus service on system bus (or session bus in development mode).
     //    Set VISAGE_SESSION_BUS=1 to use the session bus without elevated privileges.
     let session_bus = config.session_bus;
+    // Kept so `main` can stop the engine on shutdown, below.
+    let engine_ctl = engine.clone();
     let state = Arc::new(Mutex::new(AppState {
         config,
         engine,
@@ -112,6 +114,16 @@ async fn main() -> Result<()> {
         }
     }
     tracing::info!("visaged shutting down");
+
+    // Stop the engine before returning, so the models are freed before the
+    // process exits and not during it (see `EngineHandle::shutdown`). Bounded,
+    // so a verify that hangs cannot hold `systemctl stop` until systemd's own
+    // timeout.
+    match tokio::time::timeout(std::time::Duration::from_secs(10), engine_ctl.shutdown()).await {
+        Ok(Ok(())) => tracing::info!("engine stopped"),
+        Ok(Err(e)) => tracing::warn!(error = %e, "engine was already gone"),
+        Err(_) => tracing::warn!("engine did not stop within 10 s; exiting anyway"),
+    }
 
     Ok(())
 }

@@ -77,6 +77,9 @@ enum EngineRequest {
         liveness_min_displacement: f32,
         reply: oneshot::Sender<Result<VerifyResult, EngineError>>,
     },
+    /// Stop the engine: release the camera and the models on the engine
+    /// thread, then answer. See `EngineHandle::shutdown`.
+    Shutdown { reply: oneshot::Sender<()> },
 }
 
 /// Longest edge of an emitted preview frame, in pixels.
@@ -189,6 +192,26 @@ impl EngineHandle {
             .map_err(|_| EngineError::ChannelClosed)?;
         reply_rx.await.map_err(|_| EngineError::ChannelClosed)?
     }
+
+    /// Stop the engine thread and wait until it has released the camera and
+    /// the models.
+    ///
+    /// Call this before `main` returns. Without it the engine thread frees the
+    /// models only once the last handle is dropped, while the main thread is
+    /// already in `exit()` running library destructors. With OpenVINO on the
+    /// GPU that frees a compiled model against an OpenCL runtime that is being
+    /// torn down at the same moment: the daemon then dies on SIGTERM with a
+    /// double free (SIGABRT) or a SIGSEGV instead of exiting cleanly.
+    ///
+    /// A request already queued or running finishes first.
+    pub async fn shutdown(&self) -> Result<(), EngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(EngineRequest::Shutdown { reply: reply_tx })
+            .await
+            .map_err(|_| EngineError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| EngineError::ChannelClosed)
+    }
 }
 
 /// Spawn the engine on a dedicated OS thread.
@@ -277,6 +300,7 @@ pub fn spawn_engine(
             let mut consecutive_failures: u32 = 0;
 
             tracing::info!("engine thread started");
+            let mut shutdown_reply = None;
             while let Some(req) = rx.blocking_recv() {
                 let broken = match req {
                     EngineRequest::Enroll {
@@ -326,6 +350,10 @@ pub fn spawn_engine(
                         let _ = reply.send(result);
                         broken
                     }
+                    EngineRequest::Shutdown { reply } => {
+                        shutdown_reply = Some(reply);
+                        break;
+                    }
                 };
 
                 // --- Self-heal: re-open the camera after repeated broken captures ---
@@ -356,7 +384,17 @@ pub fn spawn_engine(
                     consecutive_failures = 0;
                 }
             }
+            // Release the models and the camera here, on this thread, before
+            // answering a shutdown request: `main` waits for the answer so that
+            // nothing is freed after the process has started to exit.
+            drop(detector);
+            drop(recognizer);
+            drop(camera);
+            drop(emitter);
             tracing::info!("engine thread exiting");
+            if let Some(reply) = shutdown_reply {
+                let _ = reply.send(());
+            }
         })
         .expect("failed to spawn engine thread");
 
