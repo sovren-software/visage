@@ -70,6 +70,17 @@ enum Budget {
     Open,
 }
 
+impl Budget {
+    /// A look-ahead consumes a real dequeue, even if capture ends on this frame.
+    fn allows_lookahead(self, attempts: usize) -> bool {
+        match self {
+            Self::Frames(n) => attempts < n.saturating_mul(3),
+            Self::Until(deadline) => std::time::Instant::now() < deadline,
+            Self::Open => true,
+        }
+    }
+}
+
 /// Adapt an observer that never stops the loop to the loop's signature.
 fn continue_after<F>(mut observe: F) -> impl FnMut(&Frame) -> ControlFlow<()>
 where
@@ -297,8 +308,9 @@ impl Camera {
         self.capture_frames_observed(count, |_| {})
     }
 
-    /// `capture_frames`, with every dequeued frame handed to `observe` as it
-    /// arrives — including the dark ones that are skipped.
+    /// `capture_frames`, with each classified frame handed to `observe`,
+    /// including skipped dark frames. A possible strobe minimum can wait
+    /// one frame for classification. A final look-ahead may go unused.
     ///
     /// This exists so enrollment can show the user what the camera is seeing
     /// while it captures. Blind enrollment is the single biggest gap in the
@@ -452,6 +464,26 @@ impl Camera {
                 CameraError::CaptureFailed(format!("failed to create mmap stream: {e}"))
             })?;
 
+        let mut dequeue = || -> Result<(Frame, f32), CameraError> {
+            let (buf, meta) = stream.next().map_err(|e| {
+                CameraError::CaptureFailed(format!("failed to dequeue buffer: {e}"))
+            })?;
+            let frame = Frame {
+                timestamp: std::time::Instant::now(),
+                sequence: meta.sequence,
+                data: self.buf_to_grayscale(buf)?,
+                width: self.width,
+                height: self.height,
+                is_dark: false,
+            };
+            let mean = frame.avg_brightness();
+            Ok((frame, mean))
+        };
+
+        // Keep the look-ahead and its raw mean for the next iteration.
+        let mut prev_mean = None;
+        let mut held = None;
+
         loop {
             match budget {
                 Budget::Frames(_) => {
@@ -468,25 +500,30 @@ impl Camera {
             }
             attempts += 1;
 
-            let (buf, meta) = stream.next().map_err(|e| {
-                CameraError::CaptureFailed(format!("failed to dequeue buffer: {e}"))
-            })?;
+            let (mut frame, mean) = match held.take() {
+                Some(pending) => pending,
+                None => dequeue()?,
+            };
+            // Only a possible local minimum needs a successor. At the end
+            // of the budget we can still apply the absolute dark check.
+            let dark = frame::is_dark_frame(&frame.data, 0.95);
+            let unlit = if !dark
+                && prev_mean.is_none_or(|prev| mean < prev)
+                && budget.allows_lookahead(attempts)
+            {
+                let (next, next_mean) = dequeue()?;
+                held = Some((next, next_mean));
+                frame::is_unlit_strobe_half(prev_mean, mean, next_mean)
+            } else {
+                false
+            };
+            prev_mean = Some(mean);
 
-            let mut gray = self.buf_to_grayscale(buf)?;
-
-            if frame::is_dark_frame(&gray, 0.95) {
+            if dark || unlit {
                 dark_count += 1;
-                tracing::debug!(seq = meta.sequence, "skipping dark frame");
-                // Surface it anyway: "too dark" is the most useful thing the
-                // user can be told, and it is only knowable here.
-                let flow = observe(&Frame {
-                    data: gray,
-                    width: self.width,
-                    height: self.height,
-                    timestamp: std::time::Instant::now(),
-                    sequence: meta.sequence,
-                    is_dark: true,
-                });
+                tracing::debug!(seq = frame.sequence, mean, unlit, "skipping dark frame");
+                frame.is_dark = true;
+                let flow = observe(&frame);
                 if flow.is_break() {
                     break;
                 }
@@ -501,17 +538,9 @@ impl Camera {
             // the enhancement, not the sensor. Anything reasoning about the IR
             // emitter's physical effect needs both halves raw.
             if clahe {
-                frame::clahe_enhance(&mut gray, self.width, self.height, 8, 0.02);
+                frame::clahe_enhance(&mut frame.data, self.width, self.height, 8, 0.02);
             }
 
-            let frame = Frame {
-                data: gray,
-                width: self.width,
-                height: self.height,
-                timestamp: std::time::Instant::now(),
-                sequence: meta.sequence,
-                is_dark: false,
-            };
             let flow = observe(&frame);
             good += 1;
             if keep {
@@ -555,5 +584,18 @@ impl Camera {
         }
 
         devices
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Budget;
+
+    #[test]
+    fn lookahead_respects_capture_limits() {
+        assert!(Budget::Frames(2).allows_lookahead(5));
+        assert!(!Budget::Frames(2).allows_lookahead(6));
+        assert!(!Budget::Until(std::time::Instant::now()).allows_lookahead(1));
+        assert!(Budget::Open.allows_lookahead(1));
     }
 }
